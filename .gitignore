@@ -13,7 +13,7 @@ coverage/
 /android/app/debug/
 /android/app/profile/
 /android/app/release/
-/local.properties
+local.properties
 /captures/
 
 # IDE files
