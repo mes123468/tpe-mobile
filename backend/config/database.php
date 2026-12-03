@@ -2,6 +2,20 @@
 
 use Illuminate\Support\Str;
 
+if (env('APP_ENV') === 'production') {
+    foreach (['DB_HOST', 'DB_PORT', 'DB_DATABASE', 'DB_USERNAME', 'DB_PASSWORD'] as $variable) {
+        $value = env($variable);
+
+        if ($value === null || trim((string) $value) === '') {
+            throw new RuntimeException("The {$variable} environment variable is required in production.");
+        }
+    }
+
+    if (in_array(strtolower(trim((string) env('DB_HOST'))), ['127.0.0.1', 'localhost', '::1'], true)) {
+        throw new RuntimeException('DB_HOST must point to the external database in production.');
+    }
+}
+
 return [
 
     /*
@@ -44,7 +58,6 @@ return [
 
         'mysql' => [
             'driver' => 'mysql',
-            'url' => env('DATABASE_URL') ?: env('DB_URL'),
             'host' => env('DB_HOST', '127.0.0.1'),
             'port' => env('DB_PORT', '3306'),
             'database' => env('DB_DATABASE', 'laravel'),
