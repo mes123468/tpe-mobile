@@ -193,6 +193,16 @@ void main() {
         ApiService.normalizeBaseUrl(' http://192.168.1.25:8000/api/v1/ '),
         'http://192.168.1.25:8000/api/v1',
       );
+      expect(
+        ApiService.normalizeBaseUrl('https://api.example.test/'),
+        'https://api.example.test/api/v1',
+      );
+      expect(
+        ApiService.normalizeBaseUrl(
+          'https://api.example.test/api/v1/api/v1/',
+        ),
+        'https://api.example.test/api/v1',
+      );
       expect(ApiService.normalizeBaseUrl('192.168.1.25:8000'), isNull);
       expect(ApiService.normalizeBaseUrl('ftp://example.com/api/v1'), isNull);
       expect(ApiService.normalizeBaseUrl('https://example.com/api'), isNull);

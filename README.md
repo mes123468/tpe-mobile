@@ -1,10 +1,10 @@
 # Wachemo University Durame Campus TPE
 
-This workspace contains the Flutter mobile application and a Laravel 12 REST API in `backend/`. The API uses MySQL for durable application data, signed bearer JWTs for stateless authentication, and a private local `uploads/documents/` directory for shared files.
+This workspace contains the Flutter mobile application and a Laravel 12 REST API in `backend/`. The API uses MySQL for durable application data, signed bearer JWTs for stateless authentication, and a configurable private filesystem disk for shared files.
 
 ## Requirements
 
-- PHP 8.2 or newer with `pdo_mysql`, `fileinfo`, `mbstring`, `openssl`, and `zip` extensions
+- PHP 8.2 or newer with `pdo_mysql`, `fileinfo`, `mbstring`, `openssl`, `sodium`, and `zip` extensions
 - Composer 2
 - MySQL 8 (or a compatible MySQL service)
 - Flutter 3.10+ and Dart 3
@@ -18,6 +18,8 @@ Set-Location backend
 composer install
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
+
+If Composer reports missing `ext-sodium`, make sure your PHP installation includes it and enable `extension=sodium` in the active `php.ini` (check the active file with `php --ini`), then rerun `composer install`.
 
 Create the database in MySQL (enter the local MySQL root password when prompted):
 
@@ -64,7 +66,17 @@ All seeded users have the password `Password123!`:
 | Student | `student2@wcu.edu.et` |
 | Student | `business.student@wcu.edu.et` |
 
-Public registration creates student accounts only. Create privileged roles using the admin user-management API; never expose or reuse the sample password outside local testing.
+Seed accounts are for local testing only. Production seeding is blocked by both seeders. Public registration creates student accounts only; create additional privileged roles through the admin user-management API. Never expose or reuse the sample password outside local testing.
+
+### Create the first production administrator
+
+After the production migrations finish, temporarily add a strong `ADMIN_BOOTSTRAP_PASSWORD` secret to the Render service environment, then run this once from the service shell:
+
+```sh
+php artisan admin:create-initial "Campus Administrator" admin@your-domain.example
+```
+
+The command is production-only, reads the password from the environment, validates its strength, and refuses to run if an administrator already exists. Remove `ADMIN_BOOTSTRAP_PASSWORD` from Render after the command succeeds. Do not use `php artisan migrate --seed` or `db:seed` in production.
 
 ## Main API routes
 
@@ -83,15 +95,29 @@ Send the access token on protected routes as `Authorization: Bearer <token>`. St
 
 ## Deploy
 
-The root `render.yaml` defines a Docker web service for the Laravel API, a health check, a 1 GB persistent upload disk, and `php artisan migrate --force` as a pre-deploy command. To use it, push the repository to GitHub, create a Blueprint in the Render Dashboard from that repository, and deploy the Blueprint. It uses a paid Starter service in Frankfurt because persistent disks and pre-deploy commands are not available on Render's free web-service plan.
+The root `render.yaml` defines a Docker web service for the Laravel API on Render's Free plan. To use it, push the repository to GitHub, create a Blueprint in the Render Dashboard from that repository, and deploy the Blueprint. The container runs `php artisan migrate --force --no-interaction` at startup because free web services do not support pre-deploy commands.
 
-Render does not provide a managed MySQL database. Before deploying, provision a MySQL database with a provider that allows secure connections from Render, then enter its host, database name, username, and password when Render requests the Blueprint's `DB_*` values. If the provider requires a TLS CA certificate, upload it to Render as a secret file and set `MYSQL_ATTR_SSL_CA` to its `/etc/secrets/` path; the Laravel MySQL connection is configured to use that variable. Generate an application key from the `backend/` directory with `php artisan key:generate --show` and enter the result as `APP_KEY`; Render generates `JWT_SECRET` automatically. Keep database credentials and the application key in Render's environment settings, never in Git. `APP_URL` is sourced from the Render service's public URL. The service runs migrations before every deploy; do not run `php artisan migrate --seed` in production because the sample seeder creates accounts with a publicly documented test password.
+Render does not provide a free, permanent MySQL database. Before deploying, provision a MySQL database with a provider that allows secure connections from Render, then enter its host, database name, username, and password when Render requests the Blueprint's `DB_*` values; the database provider may charge separately. If the provider requires a TLS CA certificate, upload it to Render as a secret file and set `MYSQL_ATTR_SSL_CA` to its `/etc/secrets/` path; the Laravel MySQL connection is configured to use this variable. Generate an application key from the `backend/` directory with `php artisan key:generate --show` and enter the result as `APP_KEY`; Render generates `JWT_SECRET` automatically. Keep database credentials and the application key in Render's environment settings, never in Git. `APP_URL` is sourced from the Render service's public URL. Migrations run each time the service starts; do not run `php artisan migrate --seed` in production because the sample seeder creates accounts with a publicly documented test password.
 
-After the deploy succeeds, verify `https://<your-render-service>.onrender.com/api/v1/health` returns JSON with `status: ok`; the API base URL for clients is the same address ending in `/api/v1`. The persistent disk stores uploaded documents across deploys, but disks are tied to one service instance, prevent zero-downtime deploys, and do not replace database backups. Configure SMTP environment values if password-reset email delivery is required; the default mailer only logs messages.
+Free Render web services can sleep after 15 minutes without traffic, may restart at any time, and share a 750-hour monthly allowance across the workspace. They have no persistent disk, so uploaded documents stored on the service filesystem can disappear after a restart or deploy. For durable uploads, use an external object-storage service; this may have a separate cost. Free services also cannot send mail through SMTP ports 25, 465, or 587, so use an email API provider if password-reset emails are required.
+
+Configure durable document storage with an S3-compatible bucket (including Cloudflare R2). The Render Blueprint sets `DOCUMENTS_DISK=s3` and requests `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, and `AWS_BUCKET`; it also exposes optional `AWS_ENDPOINT` and `AWS_USE_PATH_STYLE_ENDPOINT` settings. For R2, set `AWS_ENDPOINT` to the account endpoint and `AWS_USE_PATH_STYLE_ENDPOINT=true`. The local `backend/.env.example` deliberately keeps `DOCUMENTS_DISK=local`; set the S3 variables there only when configuring local S3 testing. The database stores each file's storage disk, object key, original name, MIME type, and size. Existing local records continue to use the legacy local disk until they are migrated/copied.
+
+For password resets on Render, configure `MAIL_MAILER=resend`, a verified sender in `MAIL_FROM_ADDRESS`, and `RESEND_KEY` in Render's secret environment settings. These settings are named in both `render.yaml` and `backend/.env.example`; local development retains `MAIL_MAILER=log`. The API returns HTTP 503 with a configuration/delivery message when the provider is unavailable instead of silently logging reset email. To enable push delivery, upload the Firebase Admin service-account JSON from the **same Firebase project** as the Android client config to Render as a secret file and set `FIREBASE_CREDENTIALS` to its mounted path (for example `/etc/secrets/firebase-admin.json`). Never commit the service-account JSON. The Flutter app registers FCM registration tokens after sign-in; Laravel sends evaluation-period-open and results-published notifications through the Firebase Admin SDK. This deliberately does not enable the newer FID registration mode because the current PHP Admin SDK targets registration tokens; Firebase marks the old client methods deprecated, so migrate both client and server together before that compatibility path is removed. Without the Admin secret file, in-app notifications still work but push is disabled and the server logs the missing configuration.
+
+After the deploy succeeds, verify `https://<your-render-service>.onrender.com/api/v1/health` returns JSON with `status: ok`; the API base URL for clients is the same address ending in `/api/v1`. The Blueprint makes the Render web service free to deploy, but it does not make the external database, durable file storage, email service, or other providers free.
+
+### Verify the live API and student authentication
+
+From the repository root, run the reusable PowerShell check after the API and database are live. Supply a unique test email; the script prompts for the password as a secure input, creates a student account, logs in, checks `/auth/me`, logs out, and confirms the same token is rejected. The test account remains in the database, so use a dedicated test address and do not use a real user's credentials.
+
+```powershell
+.\scripts\verify-production.ps1 -StudentName 'Production Smoke Test' -StudentEmail 'your-unique-test-address@example.com'
+```
 
 ## Flutter app
 
-Run the app from the repository root with `flutter pub get` followed by `flutter run`. Debug uses port 3000 by default; on a physical phone, update the API URL in the app's server settings to the PC's LAN IP. Release builds require an HTTPS API URL.
+Run the app from the repository root with `flutter pub get` followed by `flutter run`. Debug uses port 3000 by default; on a physical phone, update the API URL in the app's server settings to the PC's LAN IP. Release builds use the configured HTTPS API URL and never fall back to emulator or localhost addresses.
 
 ### Build and install an Android APK
 
@@ -112,4 +138,59 @@ With Android Platform Tools installed and USB debugging enabled, you can install
 adb install -r .\build\app\outputs\flutter-apk\app-debug.apk
 ```
 
-The debug APK is intended for testing and local sharing, not public release. Public distribution requires a release build signed with an app-owner-controlled upload key and an HTTPS backend; never share or commit the private signing key. A locally built APK is not automatically hosted for download—upload it to a distribution service you control if users need a download link.
+The debug APK is intended for testing and local sharing, not public release. To create a release signing keystore outside the repository, run this from PowerShell (keytool prompts for passwords and certificate details):
+
+```powershell
+New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE 'keys')
+keytool -genkeypair -v -keystore (Join-Path $env:USERPROFILE 'keys\tpe-upload-key.jks') -storetype JKS -keyalg RSA -keysize 2048 -validity 10000 -alias tpe-upload
+```
+
+Create the ignored `android\key.properties` file with your private values (the command opens Notepad and prompts to create the file if it is missing). Use forward slashes in `storeFile` so Java properties parsing handles the Windows path correctly:
+
+```powershell
+notepad .\android\key.properties
+```
+
+Enter this template, replacing all placeholders with your own values:
+
+```properties
+storeFile=C:/Users/<YOUR_WINDOWS_USERNAME>/keys/tpe-upload-key.jks
+storePassword=<YOUR_PRIVATE_STORE_PASSWORD>
+keyAlias=tpe-upload
+keyPassword=<YOUR_PRIVATE_KEY_PASSWORD>
+```
+
+Replace every placeholder with your own values; do not add this file or the keystore to Git. Keep a secure backup of the keystore and passwords, because losing them prevents signing compatible app updates.
+
+Build the production APK with the API URL baked in:
+
+```powershell
+flutter build apk --release --dart-define=TPE_API_BASE_URL=https://wcu-durame-tpe-api.onrender.com/api/v1
+```
+
+The APK is at `build\app\outputs\flutter-apk\app-release.apk`. The current configured Render URL must first return HTTP 200 from `/api/v1/health`; an earlier check returned Render's `404 no-server`, which means the service still needs a successful deployment.
+
+Verify the release signature with Android SDK Build Tools, then compare its certificate fingerprint with the keystore certificate:
+
+```powershell
+$apk = '.\build\app\outputs\flutter-apk\app-release.apk'
+$buildTools = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Android\Sdk\build-tools') -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+$apksigner = Join-Path $buildTools.FullName 'apksigner.bat'
+& $apksigner verify --verbose --print-certs $apk
+if ($LASTEXITCODE -ne 0) { throw 'APK signature verification failed.' }
+keytool -list -v -keystore (Join-Path $env:USERPROFILE 'keys\tpe-upload-key.jks') -alias tpe-upload
+```
+
+Confirm `apksigner` reports `Verifies` and compare the SHA-256 certificate digest with the keystore's certificate before distributing the APK.
+
+### End-to-end release verification
+
+Run the same checklist on an Android emulator and the TECNO Android 11 device:
+
+1. Open `https://wcu-durame-tpe-api.onrender.com/api/v1/health`; verify HTTP 200 and JSON with `status: ok` and `database: ok`.
+2. Register a student, log in, confirm the authenticated session survives an app restart, and verify logout invalidates that session.
+3. Submit an evaluation online, submit one while offline, reconnect, and confirm sync completes without duplicate submissions.
+4. Verify student/instructor reports and anonymity thresholds; as the initial administrator, perform a real admin action such as opening a period and confirm in-app plus push notifications (when Firebase Admin is configured).
+5. Upload and download a file using the configured object store, request a password reset and receive the real provider email, then complete the reset with its token.
+
+The Firebase Android client config for package `edu.wachemu.tpe` belongs at `android/app/google-services.json`; it is separate from the private Firebase Admin service-account file used by Laravel.

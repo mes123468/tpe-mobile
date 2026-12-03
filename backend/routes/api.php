@@ -3,18 +3,24 @@
 use App\Http\Controllers\Api\AdminController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\CriterionController;
+use App\Http\Controllers\Api\DeviceTokenController;
 use App\Http\Controllers\Api\EvaluationController;
 use App\Http\Controllers\Api\FileController;
 use App\Http\Controllers\Api\NotificationController;
 use App\Http\Controllers\Api\ReportController;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function () {
-    Route::get('/health', fn () => response()->json([
-        'status' => 'ok',
-        'service' => 'WCU-Durame-TPE-API',
-        'timestamp' => now()->toISOString(),
-    ]));
+    Route::get('/health', function () {
+        try {
+            DB::connection()->select('select 1');
+        } catch (Throwable) {
+            return response()->json(['status' => 'error', 'database' => 'unavailable'], 503);
+        }
+
+        return response()->json(['status' => 'ok', 'database' => 'ok']);
+    });
 
     Route::prefix('auth')->group(function () {
         Route::post('/register', [AuthController::class, 'register']);
@@ -29,6 +35,8 @@ Route::prefix('v1')->group(function () {
         Route::get('/auth/me', [AuthController::class, 'me']);
         Route::post('/auth/logout', [AuthController::class, 'logout']);
         Route::put('/auth/password', [AuthController::class, 'changePassword']);
+        Route::post('/devices/fcm-token', [DeviceTokenController::class, 'store']);
+        Route::delete('/devices/fcm-token', [DeviceTokenController::class, 'destroy']);
         Route::get('/notifications', [NotificationController::class, 'index']);
         Route::post('/notifications/{id}/read', [NotificationController::class, 'markRead'])->whereNumber('id');
         Route::get('/periods/active', [EvaluationController::class, 'activePeriod']);

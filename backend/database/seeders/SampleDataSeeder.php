@@ -7,11 +7,15 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
+use RuntimeException;
 
 class SampleDataSeeder extends Seeder
 {
     public function run(): void
     {
+        if (app()->environment('production')) {
+            throw new RuntimeException('Sample data seeding is disabled in production.');
+        }
         $departmentData = [
             ['name' => 'Computer Science', 'code' => 'CS'],
             ['name' => 'Business Administration', 'code' => 'BA'],

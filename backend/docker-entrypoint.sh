@@ -8,4 +8,6 @@ sed -i "s/<VirtualHost \*:80>/<VirtualHost *:${PORT}>/" /etc/apache2/sites-avail
 mkdir -p /var/www/html/uploads/documents
 chown www-data:www-data /var/www/html/uploads/documents
 
+php artisan migrate --force --no-interaction
+
 exec apache2-foreground

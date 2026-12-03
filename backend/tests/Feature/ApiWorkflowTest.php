@@ -3,26 +3,31 @@
 namespace Tests\Feature;
 
 use App\Models\User;
+use App\Services\DocumentStorage;
+use App\Services\FirebasePushService;
 use App\Services\JwtTokenService;
+use Database\Seeders\DatabaseSeeder;
 use Illuminate\Auth\Notifications\ResetPassword;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Storage;
+use Mockery\MockInterface;
+use RuntimeException;
 use Tests\TestCase;
 
 class ApiWorkflowTest extends TestCase
 {
     use RefreshDatabase;
 
-    private array $uploadedPaths = [];
+    private array $uploadedFiles = [];
 
     protected function tearDown(): void
     {
-        foreach ($this->uploadedPaths as $relativePath) {
-            File::delete(base_path($relativePath));
+        foreach ($this->uploadedFiles as $uploadedFile) {
+            Storage::disk($uploadedFile['disk'] ?: 'legacy_documents')->delete($uploadedFile['path']);
         }
 
         parent::tearDown();
@@ -33,8 +38,165 @@ class ApiWorkflowTest extends TestCase
         $this->getJson('/api/v1/health')
             ->assertOk()
             ->assertJsonPath('status', 'ok')
-            ->assertJsonPath('service', 'WCU-Durame-TPE-API')
-            ->assertJsonStructure(['timestamp']);
+            ->assertJsonPath('database', 'ok');
+    }
+
+    public function test_production_database_seeding_is_blocked(): void
+    {
+        $this->app->detectEnvironment(fn () => 'production');
+
+        $this->expectException(RuntimeException::class);
+        app(DatabaseSeeder::class)->run();
+    }
+
+    public function test_initial_admin_command_uses_secret_env_and_only_runs_once(): void
+    {
+        $this->app->detectEnvironment(fn () => 'production');
+        putenv('TPE_TEST_ADMIN_PASSWORD=StrongAdmin!123');
+
+        $this->artisan('admin:create-initial', [
+            'name' => 'Initial Administrator',
+            'email' => 'initial-admin@example.test',
+            '--password-env' => 'TPE_TEST_ADMIN_PASSWORD',
+        ])->assertExitCode(0);
+
+        $admin = User::query()->where('email', 'initial-admin@example.test')->firstOrFail();
+        $this->assertSame('admin', $admin->role);
+        $this->assertTrue(Hash::check('StrongAdmin!123', $admin->password));
+        $this->artisan('admin:create-initial', [
+            'name' => 'Another Administrator',
+            'email' => 'another-admin@example.test',
+            '--password-env' => 'TPE_TEST_ADMIN_PASSWORD',
+        ])->assertExitCode(1);
+
+        putenv('TPE_TEST_ADMIN_PASSWORD');
+    }
+
+    public function test_password_reset_reports_missing_production_mail_configuration(): void
+    {
+        $this->app->detectEnvironment(fn () => 'production');
+        config(['mail.default' => 'log', 'mail.from.address' => 'support@example.test']);
+
+        $this->postJson('/api/v1/auth/password/forgot', ['email' => 'person@example.test'])
+            ->assertStatus(503)
+            ->assertJsonPath('message', 'Password reset email delivery is not configured.');
+    }
+
+    public function test_authenticated_users_can_register_and_remove_only_their_fcm_token(): void
+    {
+        $student = User::query()->create([
+            'name' => 'Student Example', 'email' => 'student@example.test', 'role' => 'student', 'password' => 'Password123!',
+        ]);
+        $otherStudent = User::query()->create([
+            'name' => 'Other Student', 'email' => 'other@example.test', 'role' => 'student', 'password' => 'Password123!',
+        ]);
+        $token = app(JwtTokenService::class)->issue($student->id);
+        $otherToken = app(JwtTokenService::class)->issue($otherStudent->id);
+        $fcmToken = 'test-device-token';
+
+        $this->withToken($token)->postJson('/api/v1/devices/fcm-token', [
+            'token' => $fcmToken,
+            'platform' => 'android',
+        ])->assertOk();
+        $this->assertDatabaseHas('device_tokens', [
+            'user_id' => $student->id,
+            'token_hash' => hash('sha256', $fcmToken),
+            'platform' => 'android',
+        ]);
+
+        $this->withToken($otherToken)->deleteJson('/api/v1/devices/fcm-token', ['token' => $fcmToken])->assertOk();
+        $this->assertDatabaseCount('device_tokens', 1);
+        $this->withToken($token)->deleteJson('/api/v1/devices/fcm-token', ['token' => $fcmToken])->assertOk();
+        $this->assertDatabaseCount('device_tokens', 0);
+    }
+
+    public function test_firebase_push_service_is_safe_when_admin_credentials_are_missing(): void
+    {
+        $student = User::query()->create([
+            'name' => 'Student Example', 'email' => 'student@example.test', 'role' => 'student', 'password' => 'Password123!',
+        ]);
+        $now = now();
+        DB::table('device_tokens')->insert([
+            'user_id' => $student->id,
+            'token' => 'test-device-token',
+            'token_hash' => hash('sha256', 'test-device-token'),
+            'platform' => 'android',
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+        config(['services.firebase.credentials' => null]);
+        app(FirebasePushService::class)->sendToUsers([$student->id], 'Test', 'Test message');
+
+        $this->assertDatabaseCount('device_tokens', 1);
+    }
+
+    public function test_document_storage_uses_the_configured_s3_compatible_disk(): void
+    {
+        Storage::fake('s3');
+        config(['filesystems.documents_disk' => 's3']);
+        $storage = app(DocumentStorage::class);
+
+        $storedFile = $storage->store(
+            UploadedFile::fake()->create('transcript.pdf', 12, 'application/pdf'),
+            'test-document.pdf',
+        );
+
+        $this->assertSame('s3', $storedFile['disk']);
+        Storage::disk('s3')->assertExists($storedFile['path']);
+        $this->assertTrue($storage->exists($storedFile['disk'], $storedFile['path']));
+        $storage->delete($storedFile['disk'], $storedFile['path']);
+        Storage::disk('s3')->assertMissing($storedFile['path']);
+    }
+
+    public function test_opening_a_period_creates_in_app_and_push_notifications(): void
+    {
+        $admin = User::query()->create([
+            'name' => 'Admin Example', 'email' => 'admin@example.test', 'role' => 'admin', 'password' => 'Password123!',
+        ]);
+        $student = User::query()->create([
+            'name' => 'Student Example', 'email' => 'student@example.test', 'role' => 'student', 'password' => 'Password123!',
+        ]);
+        $departmentId = DB::table('departments')->insertGetId([
+            'name' => 'Computer Science', 'code' => 'CS', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $semesterId = DB::table('academic_semesters')->insertGetId([
+            'academic_year' => '2026/2027', 'semester' => 'Semester I',
+            'start_date' => now()->toDateString(), 'end_date' => now()->addMonth()->toDateString(),
+            'status' => 'draft', 'is_active' => false, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $courseId = DB::table('courses')->insertGetId([
+            'department_id' => $departmentId, 'code' => 'CS101', 'name' => 'Programming', 'credit_hours' => 3,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $instructor = User::query()->create([
+            'name' => 'Instructor Example', 'email' => 'instructor@example.test', 'role' => 'instructor',
+            'department_id' => $departmentId, 'password' => 'Password123!',
+        ]);
+        $assignmentId = DB::table('course_assignments')->insertGetId([
+            'instructor_id' => $instructor->id, 'course_id' => $courseId, 'academic_semester_id' => $semesterId,
+            'section' => 'A', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('student_enrollments')->insert([
+            'student_id' => $student->id, 'course_assignment_id' => $assignmentId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $this->mock(FirebasePushService::class, function (MockInterface $mock) use ($student, $semesterId) {
+            $mock->shouldReceive('sendToUsers')->once()->with(
+                [$student->id],
+                'Evaluation period opened',
+                'Evaluations are open for 2026/2027 Semester I.',
+                ['type' => 'evaluation', 'period_id' => (string) $semesterId],
+            );
+        });
+
+        $this->withToken(app(JwtTokenService::class)->issue($admin->id))
+            ->postJson('/api/v1/admin/periods/'.$semesterId.'/open')
+            ->assertOk();
+        $this->assertDatabaseHas('notifications', [
+            'user_id' => $student->id,
+            'title' => 'Evaluation period opened',
+            'type' => 'evaluation',
+        ]);
     }
 
     public function test_login_issues_a_jwt_accepted_by_the_me_endpoint(): void
@@ -627,6 +789,9 @@ class ApiWorkflowTest extends TestCase
             ->assertCreated()->assertJsonPath('data.recipient_type', 'student');
         $adminFileId = $adminUpload->json('data.id');
         $this->recordUploadedPath($adminFileId);
+        $storedFile = DB::table('shared_files')->find($adminFileId);
+        $this->assertSame('local', $storedFile->storage_disk);
+        $this->assertTrue(Storage::disk($storedFile->storage_disk)->exists($storedFile->stored_path));
 
         $this->withToken($studentToken)->getJson('/api/v1/files/inbox')
             ->assertOk()->assertJsonPath('data.0.title', 'Student notice');
@@ -651,9 +816,9 @@ class ApiWorkflowTest extends TestCase
 
     private function recordUploadedPath(int $id): void
     {
-        $path = DB::table('shared_files')->where('id', $id)->value('stored_path');
-        if ($path !== null) {
-            $this->uploadedPaths[] = $path;
+        $file = DB::table('shared_files')->where('id', $id)->first(['stored_path', 'storage_disk']);
+        if ($file !== null) {
+            $this->uploadedFiles[] = ['path' => $file->stored_path, 'disk' => $file->storage_disk];
         }
     }
 }

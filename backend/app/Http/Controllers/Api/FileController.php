@@ -3,15 +3,16 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Services\DocumentStorage;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\File;
 use Illuminate\Support\Str;
-use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Symfony\Component\HttpFoundation\Response;
 
 class FileController extends Controller
 {
+    public function __construct(private readonly DocumentStorage $documents) {}
 
     public function upload(Request $request): JsonResponse
     {
@@ -43,10 +44,7 @@ class FileController extends Controller
         $mimeType = $file->getMimeType() ?: 'application/octet-stream';
         $fileSize = $file->getSize();
         $storedName = Str::uuid().'.'.$extension;
-        $directory = base_path('uploads/documents');
-        File::ensureDirectoryExists($directory);
-        $file->move($directory, $storedName);
-        $storedPath = 'uploads/documents/'.$storedName;
+        $storedFile = $this->documents->store($file, $storedName);
 
         try {
             $id = DB::table('shared_files')->insertGetId([
@@ -57,13 +55,14 @@ class FileController extends Controller
                 'title' => $data['title'] ?? pathinfo($originalName, PATHINFO_FILENAME),
                 'description' => $data['description'] ?? null,
                 'original_name' => $originalName,
-                'stored_path' => $storedPath,
+                'stored_path' => $storedFile['path'],
+                'storage_disk' => $storedFile['disk'],
                 'mime_type' => $mimeType,
                 'file_size' => $fileSize,
                 'created_at' => now(),
             ]);
         } catch (\Throwable $exception) {
-            File::delete($directory.DIRECTORY_SEPARATOR.$storedName);
+            $this->documents->delete($storedFile['disk'], $storedFile['path']);
             throw $exception;
         }
 
@@ -102,18 +101,14 @@ class FileController extends Controller
         return response()->json(['data' => $items]);
     }
 
-    public function download(Request $request, int $id): BinaryFileResponse|JsonResponse
+    public function download(Request $request, int $id): Response|JsonResponse
     {
         $file = DB::table('shared_files')->find($id);
         abort_if($file === null, 404, 'File not found.');
         abort_unless($this->canAccess($request, $file), 403, 'You are not authorized to download this file.');
-        $path = $this->absolutePath($file->stored_path);
-        abort_unless(File::isFile($path), 404, 'The file is no longer available.');
+        abort_unless($this->documents->exists($file->storage_disk, $file->stored_path), 404, 'The file is no longer available.');
 
-        return response()->download($path, $file->original_name, [
-            'Content-Type' => $file->mime_type,
-            'X-Content-Type-Options' => 'nosniff',
-        ]);
+        return $this->documents->download($file->storage_disk, $file->stored_path, $file->original_name, $file->mime_type);
     }
 
     public function destroy(Request $request, int $id): JsonResponse
@@ -123,11 +118,8 @@ class FileController extends Controller
         abort_unless($request->user()->role === 'admin' || $file->sender_id === $request->user()->id,
             403, 'Only the sender or an admin can delete this file.');
 
-        $path = $this->absolutePath($file->stored_path);
         DB::table('shared_files')->where('id', $id)->delete();
-        if (File::isFile($path)) {
-            File::delete($path);
-        }
+        $this->documents->delete($file->storage_disk, $file->stored_path);
 
         return response()->json(['message' => 'File deleted.']);
     }
@@ -148,13 +140,6 @@ class FileController extends Controller
         return ($file->recipient_type === 'student' && (int) $file->recipient_id === (int) $user->id)
             || ($file->recipient_type === 'department' && $user->department_id !== null && (int) $file->recipient_id === (int) $user->department_id)
             || $file->recipient_type === 'all_students';
-    }
-
-    private function absolutePath(string $relativePath): string
-    {
-        $name = basename($relativePath);
-
-        return base_path('uploads/documents/'.$name);
     }
 
     private function present(object $file, string $senderName): array

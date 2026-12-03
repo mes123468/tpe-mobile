@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:tpe_mobile/models/auth_user.dart';
 import 'package:tpe_mobile/services/api_service.dart';
+import 'package:tpe_mobile/services/firebase_messaging_service.dart';
 import 'package:tpe_mobile/services/secure_storage.dart';
 
 class AuthProvider extends ChangeNotifier {
@@ -47,6 +49,9 @@ class AuthProvider extends ChangeNotifier {
         _user = null;
       }
     }
+    if (_user != null && !_user!.isLocalDemo) {
+      unawaited(FirebaseMessagingService.registerCurrentDevice());
+    }
     notifyListeners();
   }
 
@@ -67,6 +72,7 @@ class AuthProvider extends ChangeNotifier {
       await SecureStorage.writeToken(token);
       await SecureStorage.writeUser(jsonEncode(userData));
       await SecureStorage.writeClientUuid(_user!.clientUuid ?? '');
+      unawaited(FirebaseMessagingService.registerCurrentDevice());
       if (_user!.isActive) {
         try {
           await SecureStorage.saveOfflineCredentials(_user!.email, password);
@@ -143,6 +149,7 @@ class AuthProvider extends ChangeNotifier {
     _isLoading = true;
     notifyListeners();
     if (!wasLocalDemo) {
+      await FirebaseMessagingService.unregisterCurrentDevice();
       try {
         await _api.logout();
       } catch (_) {}

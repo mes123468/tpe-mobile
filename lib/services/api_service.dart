@@ -37,6 +37,8 @@ class PendingApiServerChangeException implements Exception {
 class ApiService {
   static const String _baseUrlOverride =
       String.fromEnvironment('TPE_API_BASE_URL');
+  static const String _productionApiBaseUrl =
+      'https://wcu-durame-tpe-api.onrender.com/api/v1';
   static const String _baseUrlPreferenceKey = 'tpe_api_base_url';
   static const String _missingApiBaseUrlMessage = 'API_BASE_URL_NOT_CONFIGURED';
   static String? _configuredBaseUrl;
@@ -48,14 +50,13 @@ class ApiService {
 
   static String get _defaultBaseUrl {
     if (_baseUrlOverride.isEmpty) {
-      if (kReleaseMode) return '';
+      if (kReleaseMode) return _productionApiBaseUrl;
       final host = defaultTargetPlatform == TargetPlatform.android
           ? '10.0.2.2'
           : '127.0.0.1';
       return 'http://$host:3000/api/v1';
     }
-    return normalizeBaseUrl(_baseUrlOverride, requireHttps: kReleaseMode) ??
-        (kReleaseMode ? '' : _baseUrlOverride);
+    return normalizeBaseUrl(_baseUrlOverride, requireHttps: kReleaseMode) ?? '';
   }
 
   static String? normalizeBaseUrl(String value,
@@ -72,8 +73,18 @@ class ApiService {
       return null;
     }
 
-    final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
-    if (!path.endsWith('/api/v1')) return null;
+    var path = uri.path
+        .replaceAll(RegExp(r'/+'), '/')
+        .replaceFirst(RegExp(r'/+$'), '');
+    while (path.endsWith('/api/v1/api/v1')) {
+      path = path.substring(0, path.length - '/api/v1'.length);
+    }
+    if (path.isEmpty) {
+      path = '/api/v1';
+    } else if (!path.endsWith('/api/v1')) {
+      return null;
+    }
+
     return uri.replace(path: path).toString();
   }
 
@@ -680,6 +691,25 @@ class ApiService {
   Future<void> markNotificationRead(int id) async {
     try {
       await _dio.post('/notifications/$id/read');
+    } on DioException catch (e) {
+      throw _handleError(e);
+    }
+  }
+
+  Future<void> registerFcmToken(String token, String platform) async {
+    try {
+      await _dio.post('/devices/fcm-token', data: {
+        'token': token,
+        'platform': platform,
+      });
+    } on DioException catch (e) {
+      throw _handleError(e);
+    }
+  }
+
+  Future<void> unregisterFcmToken(String token) async {
+    try {
+      await _dio.delete('/devices/fcm-token', data: {'token': token});
     } on DioException catch (e) {
       throw _handleError(e);
     }

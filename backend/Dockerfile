@@ -3,6 +3,8 @@ FROM php:8.3-apache
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libzip-dev unzip \
     && docker-php-ext-install pdo_mysql zip \
+    && (php -r 'exit(extension_loaded("sodium") ? 0 : 1);' || docker-php-ext-enable sodium) \
+    && php -r 'if (! extension_loaded("sodium")) { exit(1); }' \
     && a2enmod rewrite \
     && rm -rf /var/lib/apt/lists/*
 

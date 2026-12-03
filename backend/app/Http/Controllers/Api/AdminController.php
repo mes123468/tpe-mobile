@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Services\FirebasePushService;
 use App\Support\UserPresenter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -307,6 +308,11 @@ class AdminController extends Controller
             'created_at' => $now,
             'updated_at' => $now,
         ])->all());
+
+        app(FirebasePushService::class)->sendToUsers($recipientIds->all(), $title, $body, [
+            'type' => 'evaluation',
+            'period_id' => (string) $period->id,
+        ]);
     }
 
     public function participation(): JsonResponse

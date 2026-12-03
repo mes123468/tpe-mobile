@@ -10,10 +10,12 @@ use Illuminate\Auth\Events\PasswordReset;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Password as PasswordBroker;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
+use Throwable;
 
 class AuthController extends Controller
 {
@@ -84,9 +86,34 @@ class AuthController extends Controller
     public function requestPasswordReset(Request $request): JsonResponse
     {
         $request->validate(['email' => ['required', 'email']]);
-        PasswordBroker::sendResetLink($request->only('email'));
+
+        if (! $this->passwordResetMailConfigured()) {
+            return response()->json(['message' => 'Password reset email delivery is not configured.'], 503);
+        }
+
+        try {
+            PasswordBroker::sendResetLink($request->only('email'));
+        } catch (Throwable $exception) {
+            Log::error('Password reset email delivery failed.', ['exception' => $exception::class]);
+
+            return response()->json(['message' => 'Password reset email delivery is temporarily unavailable.'], 503);
+        }
 
         return response()->json(['message' => 'If the account exists, password reset instructions have been sent.']);
+    }
+
+    private function passwordResetMailConfigured(): bool
+    {
+        $mailer = config('mail.default');
+        if (app()->environment('production') && in_array($mailer, ['log', 'array'], true)) {
+            return false;
+        }
+
+        if ($mailer === 'resend' && blank(config('services.resend.key'))) {
+            return false;
+        }
+
+        return filled(config('mail.from.address'));
     }
 
     public function resetPassword(Request $request): JsonResponse
